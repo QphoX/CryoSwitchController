@@ -306,12 +306,30 @@ class Labphox:
 
         return response
 
-    def communication_handler(self, cmd, standard=True, is_encoded=False):
+    def send_without_reply(self, encoded_cmd):
+        if self.USB_or_ETH == 1:
+            self.flush_input_buffer()
+            self.write(encoded_cmd)
+        elif self.USB_or_ETH == 2:
+            with socket.socket(family=socket.AF_INET, type=socket.SOCK_DGRAM) as UDP_connection:
+                UDP_connection.sendto(encoded_cmd, (self.ETH_HOST, self.ETH_PORT))
+        elif self.USB_or_ETH == 3:
+            with socket.socket(family=socket.AF_INET, type=socket.SOCK_STREAM) as TCP_connection:
+                TCP_connection.connect((self.ETH_HOST, self.ETH_PORT))
+                TCP_connection.sendall(encoded_cmd)
+        else:
+            raise Exception("Invalid communication options USB_or_ETH=", self.USB_or_ETH)
+
+    def communication_handler(self, cmd, standard=True, is_encoded=False, expect_reply=True):
         response = ''
         if is_encoded:
             encoded_cmd = cmd
         else:
             encoded_cmd = cmd.encode()
+
+        if not expect_reply:
+            self.send_without_reply(encoded_cmd)
+            return None
 
         if self.USB_or_ETH == 1:
             reply = self.USB_communication_handler(encoded_cmd)
@@ -639,10 +657,10 @@ class Labphox:
     def reset_cmd(self, cmd):
         response = None
         if self.compare_cmd(cmd, 'reset'):
-            response = self.communication_handler('W:7:R:;')
+            response = self.communication_handler('W:7:R:;', expect_reply=False)
 
         elif self.compare_cmd(cmd, 'boot'):
-            response = self.communication_handler('W:7:B:;')
+            response = self.communication_handler('W:7:B:;', expect_reply=False)
 
         elif self.compare_cmd(cmd, 'soft_reset'):
             response = self.communication_handler('W:7:S:;')

@@ -109,9 +109,16 @@ class Cryoswitch:
         self.disable_5V()
 
     def reset(self):
-        """Reboot the board, then wait 3 s. Call start() again before switching."""
+        """Reboot the board and wait until it answers again. Call start() again before switching."""
         self.labphox.reset_cmd('reset')
-        time.sleep(3)
+        self.labphox.disconnect()
+        for attempt in range(4):
+            time.sleep(5)  # the board reboots 4 s after the command
+            try:
+                return self.labphox.connect(HW_val=False)
+            except Exception as error:
+                last_error = error
+        raise TimeoutError('The board did not answer after the reset') from last_error
 
     def reconnect(self):
         """Open the connection to the board again, with the same connection settings."""
