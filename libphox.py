@@ -306,12 +306,30 @@ class Labphox:
 
         return response
 
-    def communication_handler(self, cmd, standard=True, is_encoded=False):
+    def send_without_reply(self, encoded_cmd):
+        if self.USB_or_ETH == 1:
+            self.flush_input_buffer()
+            self.write(encoded_cmd)
+        elif self.USB_or_ETH == 2:
+            with socket.socket(family=socket.AF_INET, type=socket.SOCK_DGRAM) as UDP_connection:
+                UDP_connection.sendto(encoded_cmd, (self.ETH_HOST, self.ETH_PORT))
+        elif self.USB_or_ETH == 3:
+            with socket.socket(family=socket.AF_INET, type=socket.SOCK_STREAM) as TCP_connection:
+                TCP_connection.connect((self.ETH_HOST, self.ETH_PORT))
+                TCP_connection.sendall(encoded_cmd)
+        else:
+            raise Exception("Invalid communication options USB_or_ETH=", self.USB_or_ETH)
+
+    def communication_handler(self, cmd, standard=True, is_encoded=False, expect_reply=True):
         response = ''
         if is_encoded:
             encoded_cmd = cmd
         else:
             encoded_cmd = cmd.encode()
+
+        if not expect_reply:
+            self.send_without_reply(encoded_cmd)
+            return None
 
         if self.USB_or_ETH == 1:
             reply = self.USB_communication_handler(encoded_cmd)
@@ -404,6 +422,7 @@ class Labphox:
     # When the firmware gains a feature, add it here and guard its commands with require_FW().
     FW_FEATURES = {
         'eth_config': (5, 1, 1),  # Ethernet gateway (W:Q:M/N), UDP port (W:Q:A/B), active config (W:Q:O)
+        'fw_update_udp': (5, 2, 0),  # Bootloader + firmware image download over UDP (Updator/)
     }
 
     def read_FW_version(self, probe_timeout=0.5):
@@ -639,10 +658,10 @@ class Labphox:
     def reset_cmd(self, cmd):
         response = None
         if self.compare_cmd(cmd, 'reset'):
-            response = self.communication_handler('W:7:R:;')
+            response = self.communication_handler('W:7:R:;', expect_reply=False)
 
         elif self.compare_cmd(cmd, 'boot'):
-            response = self.communication_handler('W:7:B:;')
+            response = self.communication_handler('W:7:B:;', expect_reply=False)
 
         elif self.compare_cmd(cmd, 'soft_reset'):
             response = self.communication_handler('W:7:S:;')
@@ -773,6 +792,24 @@ class Labphox:
                     print('Error while sending key!')
 
         return response
+
+    def require_firmware_update(self):
+        """Raise NotImplementedError if the connected board cannot be updated with send_firmware()."""
+        if self.USB_or_ETH != 2:
+            raise NotImplementedError('Firmware update needs an Ethernet connection: use Cryoswitch(IP=...).')
+        self.require_FW('fw_update_udp')
+
+    def send_firmware(self, image_path, progress=None, before_send=None):
+        try:
+            from .Updator.firmware_update import update_firmware
+        except ImportError:
+            from Updator.firmware_update import update_firmware
+
+        self.require_firmware_update()
+        versions = update_firmware(self.ETH_HOST, self.ETH_PORT, image_path, progress=progress,
+                                   before_send=before_send)
+        self.utility_cmd('info')  # refresh FW version and feature flags
+        return versions
 
 
 if __name__ == "__main__":

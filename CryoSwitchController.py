@@ -109,9 +109,16 @@ class Cryoswitch:
         self.disable_5V()
 
     def reset(self):
-        """Reboot the board, then wait 3 s. Call start() again before switching."""
+        """Reboot the board and wait until it answers again. Call start() again before switching."""
         self.labphox.reset_cmd('reset')
-        time.sleep(3)
+        self.labphox.disconnect()
+        for attempt in range(4):
+            time.sleep(5)  # the board reboots 4 s after the command
+            try:
+                return self.labphox.connect(HW_val=False)
+            except Exception as error:
+                last_error = error
+        raise TimeoutError('The board did not answer after the reset') from last_error
 
     def reconnect(self):
         """Open the connection to the board again, with the same connection settings."""
@@ -473,11 +480,36 @@ class Cryoswitch:
             print(f'{key}: {val}')
         return config
 
+    # --- Firmware update ---
+
+    def update_firmware(self, image_path=None, *, progress=None, start_dir=None):
+        """Update the board firmware over Ethernet. Needs board firmware 5.2.0 or newer.
+
+        Without image_path, opens a window to select the update.bin file (needs PyQt5, see
+        requirements-gui.txt) and returns the selected path, or None if cancelled. With image_path,
+        updates directly and returns (version_before, version_after); progress(percent, message)
+        is called along the way.
+
+        The board is put in standby first and reboots after the update: call start() again before
+        switching, also after a failed update.
+        """
+        self.labphox.require_firmware_update()
+        if image_path is None:
+            try:
+                from .Updator.firmware_update_window import show_firmware_update_window
+            except ImportError:
+                from Updator.firmware_update_window import show_firmware_update_window
+            return show_firmware_update_window(
+                on_update=lambda path, progress: self.update_firmware(path, progress=progress),
+                start_dir=start_dir)
+
+        return self.labphox.send_firmware(image_path, progress=progress, before_send=self.standby)
+
     # --- Deprecated ---
 
     def flash(self, path=None):
         """Deprecated: it wrote an outdated bundled image over USB, which would erase the bootloader on newer boards."""
-        raise NotImplementedError('flash() has been removed. Please contact QphoX to update the board firmware.')
+        raise NotImplementedError('flash() has been removed. Use update_firmware() over Ethernet, or contact QphoX if the board firmware is older than 5.2.0.')
 
     # ==========================================================================
     # INTERNAL: used by the public API and the GUI. May change without notice.
