@@ -4,7 +4,6 @@ import time
 import json
 import socket
 import numpy as np
-import subprocess
 import os
 import logging
 import re
@@ -774,51 +773,6 @@ class Labphox:
                     print('Error while sending key!')
 
         return response
-
-    def FLASH_utils(self, path=None):
-        DFU_name = '0483:df11'
-        found = False
-        process = subprocess.Popen([r'.\Firmware\dfu-util', '-l'], shell=True,
-                                   stdout=subprocess.PIPE,
-                                   universal_newlines=True)
-
-        start_time = time.time()
-        exc_time = 0
-        output = ''
-        while exc_time < self.time_out:
-            output = process.stdout.readline()
-            if 'Internal Flash' in output and 'Found DFU: [' + DFU_name + ']' in output:
-                found = True
-                break
-            exc_time = time.time() - start_time
-
-        if not found:
-            print('Couldn\'t find the the device')
-        else:
-            print('Device found in', output.strip().strip('Found DFU: '))
-
-            if not path:
-                path = '.'
-            process = subprocess.Popen(r'.\Firmware\dfu-util -d ' + DFU_name + ' -a 0 -s 0x08000000:leave -D ' + path + r'\Firmware\Labphox.bin', shell=True,
-                                       stdout=subprocess.PIPE,
-                                       universal_newlines=True)
-
-            start_time = time.time()
-            exc_time = 0
-            poll = process.poll()
-            while poll is None:
-                output = process.stdout.readline()
-                if 'Download' in output or 'device'.upper() in output.upper() or 'dfu'.upper() in output.upper() and 'bugs' not in output:
-                    print(output.strip())
-                exc_time = time.time() - start_time
-
-                if exc_time > self.time_out:
-                    break
-                else:
-                    poll = process.poll()
-
-            print('Flashing time', round(exc_time, 2), 's')
-            print('Flash ended! Please disconnect the device.')
 
 
 if __name__ == "__main__":

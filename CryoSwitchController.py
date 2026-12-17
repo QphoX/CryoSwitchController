@@ -148,13 +148,8 @@ class Cryoswitch:
         return [UID0, UID1, UID2]
 
     def flash(self, path=None):
-        reply = input('Are you sure you want to flash the device?')
-        if 'Y' in reply.upper():
-            self.set_FW_upgrade_mode()
-            time.sleep(5)
-            self.labphox.FLASH_utils(path)
-        else:
-            print('Aborting flash sequence...')
+        """Removed: it wrote an outdated bundled image over USB, which would erase the bootloader on newer boards."""
+        raise NotImplementedError('flash() has been removed. Please contact QphoX to update the board firmware.')
 
     def reset(self):
         self.labphox.reset_cmd('reset')
