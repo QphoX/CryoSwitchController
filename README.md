@@ -86,6 +86,21 @@ Everything else in that file is internal and may change without notice.
 | Pulse settings | `set_output_voltage`, `set_pulse_duration_ms`, `set_sampling_frequency_khz` |
 | Overcurrent protection | `enable_OCP`, `set_OCP_mA`, `reset_OCP`, `get_OCP_status`, `enable_chopping`, `disable_chopping` |
 | Measurements and diagnostics | `get_converter_voltage`, `get_bias_voltage`, `get_internal_temperature`, `get_HW_revision`, `test_internals` |
+| Firmware update | `update_firmware` |
 | Network settings | `set_ip`, `get_ip`, `set_sub_net_mask`, `get_sub_net_mask`, `set_gateway`, `get_gateway`, `set_eth_port`, `get_eth_port`, `get_active_network_config` |
 
-`flash()` has been removed: contact QphoX to update the board firmware.
+
+## Firmware update
+Needs an Ethernet connection and board firmware 5.2.0 or newer. Contact QphoX for older boards.
+`flash()` (update over USB) has been removed.
+
+```python
+from CryoSwitchController import Cryoswitch
+
+switch = Cryoswitch(IP='192.168.1.101')
+switch.update_firmware('update.bin')   # or update_firmware() to select the file in a window
+switch.start()                         # the board has rebooted: start it again before switching
+```
+
+The window needs extra packages: `pip install -r requirements-gui.txt`.
+Do not switch or power off the board during the update. If it fails, call `start()` before switching again.
