@@ -61,23 +61,429 @@ class Cryoswitch:
         if self.log_wav:
             self.log_wav_init()
 
-    def tracking_init(self):
+    # ==========================================================================
+    # PUBLIC API: the supported functions. Listed in README.md, keep both in step.
+    # ==========================================================================
+
+    # --- Setup and power ---
+
+    def start(self):
+        """Power up and initialise the controller. Call this before switching.
+
+        Enables the supply rails, converter and output channels, and sets: 15 ms pulses, 80 mA
+        overcurrent limit, chopping on, switch model R583423141. The output voltage keeps its last
+        value (5 V on a new instance).
+        """
+        if self.verbose:
+            print('Initialization...')
+        self.labphox.ADC_cmd('start')
+
+        self.enable_3V3()
+        self.enable_5V()
+        self.enable_OCP()
+        self.set_OCP_mA(80)
+        self.enable_chopping()
+
+        self.set_pulse_duration_ms(15)
+
+        self.enable_converter()
+        # self.set_output_voltage(5)
+
+        time.sleep(1)
+        self.enable_output_channels()
+        self.select_switch_model('R583423141')
+
+        if not self.get_power_status():
+            if self.verbose:
+                print('POWER STATUS: Output voltage not enabled')
+        else:
+            if self.verbose:
+                print('POWER STATUS: Ready')
+
+    def standby(self):
+        """Set the output to 5 V, then turn off the converter and the supply rails. Call start() to use it again."""
+        self.set_output_voltage(5)
+        self.disable_converter()
+        self.disable_negative_supply()
+        self.disable_3V3()
+        self.disable_5V()
+
+    def reset(self):
+        """Reboot the board, then wait 3 s. Call start() again before switching."""
+        self.labphox.reset_cmd('reset')
+        time.sleep(3)
+
+    def reconnect(self):
+        """Open the connection to the board again, with the same connection settings."""
+        self.labphox.connect()
+
+    def get_power_status(self):
+        """Return the converter power status: 1 enabled, 0 disabled."""
+        return self.labphox.gpio_cmd('PWR_STATUS')
+
+    def get_output_state(self):
+        """Same reading as get_power_status()."""
+        return self.labphox.gpio_cmd('PWR_STATUS')
+
+    # --- Switching ---
+
+    def connect(self, port, contact):
+        """Connect a contact (1-6) of a port ('A'-'D') by sending one pulse.
+
+        Returns the measured current waveform in mA, None if the port or contact is not valid, or an
+        empty list if the channel could not be selected (no pulse is sent).
+        """
+        send_pulse = self.validate_port_contact(port, contact)
+
+        if send_pulse:
+            if self.debug:
+                print(f'Connecting Port:{port}, Contact {contact}')
+
+            current_profile = self.select_and_pulse(port, contact, 1)
+            return current_profile
+        else:
+            print(f'Port or contact out of range: Port {port}, Contact {contact}')
+            return None
+
+    def disconnect(self, port, contact):
+        """Disconnect a contact (1-6) of a port ('A'-'D') by sending one pulse. Returns the same as connect()."""
+        send_pulse = self.validate_port_contact(port, contact)
+
+        if send_pulse:
+            if self.debug:
+                print(f'Connecting Port:{port}, Contact {contact}')
+
+            current_profile = self.select_and_pulse(port, contact, 0)
+            return current_profile
+        else:
+            print(f'Port or contact out of range: Port {port}, Contact {contact}')
+            return None
+
+    def disconnect_all(self, port):
+        """Send a disconnect pulse to all 6 contacts of a port."""
+        for contact in range(1, 7):
+            self.disconnect(port, contact)
+        if self.plot:
+            plt.legend([1, 2, 3, 4, 5, 6])
+
+    def smart_connect(self, port, contact, force=False):
+        """Connect a contact after disconnecting any other contact of the port that is tracked as connected.
+
+        Relies on the saved switch states, not on a measurement. If the contact is already tracked as
+        connected, no connect pulse is sent and None is returned, unless force=True.
+        """
+        states = self.get_switches_state()
+        port_state = states['port_' + port]
+        contacts = [1, 2, 3, 4, 5, 6]
+        contacts.remove(contact)
+        for other_contact in contacts:
+            if port_state['contact_' + str(other_contact)] == 1:
+                print('Disconnecting', other_contact)
+                self.disconnect(port, other_contact)
+
+        if port_state['contact_' + str(contact)] == 1:
+            print('Contact', contact, 'is already connected')
+            if force:
+                print('Connecting', contact)
+                return self.connect(port, contact)
+        else:
+            print('Connecting', contact)
+            return self.connect(port, contact)
+
+        return None
+
+    def get_switches_state(self, port=None):
+        """Return the last known state of all ports as a dictionary (1 connected, 0 disconnected).
+
+        States come from the saved pulse tracking, not from a measurement. With port, also prints a
+        diagram of that port.
+        """
         file = open(self.track_states_file)
         states = json.load(file)
         file.close()
-        if self.SN not in states.keys():
-            states[self.SN] = states['SN']
-            with open(self.track_states_file, 'w') as outfile:
-                json.dump(states, outfile, indent=4, sort_keys=True)
+        ports = []
+        if self.ports_enabled == 1:
+            ports = ['A']
+        elif self.ports_enabled == 2:
+            ports = ['A', 'B']
+        elif self.ports_enabled == 3:
+            ports = ['A', 'B', 'C']
+        elif self.ports_enabled == 4:
+            ports = ['A', 'B', 'C', 'D']
 
-    def pulse_logging_init(self):
-        if not os.path.isfile(self.pulse_logging_filename):
-            file = open(self.pulse_logging_filename, 'w')
-            file.close()
+        if self.SN in states.keys():
+            if port in ports:
+                current_state = states[self.SN]
+                print('Port ' + port + ' state')
+                for switch in range(1, 7):
+                    state = current_state['port_' + port]['contact_' + str(switch)]
+                    if state:
+                        if switch == 1:
+                            print(str(switch) + ' ----' + chr(0x2510))
+                        else:
+                            print(str(switch) + ' ----' + chr(0x2524))
+                    else:
+                        print(str(switch) + ' -  -' + chr(0x2502))
+                print('      ' + chr(0x2514) + '- COM')
+                print('')
 
-    def log_wav_init(self):
-        if not os.path.isdir(self.log_wav_dir):
-            os.mkdir(self.log_wav_dir)
+            return states[self.SN]
+        else:
+            return None
+
+    def get_pulse_history(self, port=None, pulse_number=None):
+        """Print the last pulses (5 by default), optionally only those of one port."""
+        if not pulse_number:
+            pulse_number = self.log_pulses_to_display
+
+        with open(self.pulse_logging_filename, 'r') as logging_file:
+            pulse_info = logging_file.readlines()
+
+        list_for_display = []
+        counter = 0
+        for idx, pulse in enumerate(pulse_info):
+            pulse = pulse_info[-idx-1]
+            if port:
+                if "Port:" + port + "-" in pulse:
+                    list_for_display.append(pulse)
+                    counter += 1
+            else:
+                list_for_display.append(pulse)
+                counter += 1
+
+            if counter >= pulse_number:
+                break
+
+        for idx, pulse in enumerate(list_for_display):
+            raw_data = list_for_display[-idx - 1].split(',')
+            if '*' in raw_data[-1]:
+                extra_text = raw_data[1].split('*')[-1].strip()
+                pulse_time = time.localtime(int(raw_data[1].split('*')[0].split(':')[-1].strip()))
+            else:
+                extra_text = ''
+                pulse_time = time.localtime(int(raw_data[1].split(':')[-1].strip()))
+
+            print(raw_data[0] + ', ' + time.strftime("%a %b-%m %H:%M:%S%p", pulse_time) + ' ' + extra_text)
+
+    def select_switch_model(self, model='R583423141'):
+        """Select the switch model: 'R583423141' or 'R573423600'. Returns False if the model is unknown."""
+        if model.upper() == 'R583423141'.upper():
+            self.current_switch_model = 'R583423141'
+            self.labphox.IO_expander_cmd('type', value=1)
+            return True
+
+        elif model.upper() == 'R573423600'.upper():
+            self.current_switch_model = 'R573423600'
+            self.labphox.IO_expander_cmd('type', value=2)
+            return True
+        else:
+            return False
+
+    # --- Pulse settings ---
+
+    def set_output_voltage(self, Vout):
+        """Set the pulse voltage in V.
+
+        Returns the measured voltage, or False if Vout is out of range. Check the returned value: a
+        voltage that is off target is only reported by a printed message.
+        """
+        if self.converter_output_voltage_range[0] <= Vout <= self.converter_output_voltage_range[1]:
+            if Vout > 10:
+                self.disable_negative_supply()
+            else:
+                self.enable_negative_supply()
+            self.labphox.DAC_cmd('on', DAC=1)
+            code = self.calculate_output_code(Vout)
+            if code:
+                self.labphox.DAC_cmd('set', DAC=1, value=code)
+                # if Vout < self.converter_voltage:
+                #     self.discharge()
+                time.sleep(2)
+                self.converter_voltage = Vout
+                measured_voltage = self.get_converter_voltage()
+
+                if self.verbose:
+                    self.check_voltage(measured_voltage, Vout, tolerance=self.tolerance, pre_str='CONVERTER STATUS:')
+
+                return measured_voltage
+            else:
+                print(f'Failed to calculate output code')
+                return False
+        else:
+            print(f'Voltage outside of range ({self.converter_output_voltage_range[0]}V-{self.converter_output_voltage_range[1]}V)')
+
+        return False
+
+    def set_pulse_duration_ms(self, ms_duration):
+        """Set the pulse duration in ms. Out-of-range values are ignored, with a printed message."""
+        if self.pulse_duration_range[0] <= ms_duration <= self.pulse_duration_range[1]:
+            self.pulse_duration_ms = ms_duration
+            pulse_offset = 100
+            self.labphox.timer_cmd('duration', round(ms_duration * 100 + pulse_offset))
+            if self.verbose:
+                print(f'Pulse duration set to {ms_duration} ms')
+        else:
+            print(f'Pulse duration outside of range ({self.pulse_duration_range[0]}-{self.pulse_duration_range[1]}ms)')
+
+    def set_sampling_frequency_khz(self, f_khz):
+        """Set the sampling frequency of the current waveform in kHz. Out-of-range values are ignored, with a printed message."""
+        if self.sampling_frequency_range[0] <= f_khz <= self.sampling_frequency_range[1]:
+            self.labphox.timer_cmd('sampling', int(84000/f_khz))
+            self.sampling_freq = f_khz * 1000
+        else:
+            print(f'Sampling frequency outside of range ({self.sampling_frequency_range[0]}-{self.sampling_frequency_range[1]}khz)')
+
+    # --- Overcurrent protection (OCP) ---
+
+    def enable_OCP(self):
+        """Enable the overcurrent protection and set its limit to 100 mA."""
+        code = self.calculate_OCP_code(50)
+        self.labphox.DAC_cmd('set', DAC=2, value=code)
+        self.labphox.DAC_cmd('on', DAC=2)
+        self.set_OCP_mA(100)
+
+    def set_OCP_mA(self, OCP_value):
+        """Set the overcurrent limit in mA. Returns the value, or None if it is out of range."""
+        if self.OCP_range[0] <= OCP_value <= self.OCP_range[1]:
+            DAC_reg = self.calculate_OCP_code(OCP_value)
+            if DAC_reg:
+                self.labphox.DAC_cmd('set', DAC=2, value=DAC_reg)
+                return OCP_value
+        print(f'Over current protection outside of range {self.OCP_range[0]}-{self.OCP_range[1]}mA')
+        return None
+
+    def reset_OCP(self):
+        """Reset the overcurrent protection after it triggered. Leaves chopping disabled."""
+        self.labphox.gpio_cmd('CHOPPING_EN', 1)
+        time.sleep(0.2)
+        self.labphox.gpio_cmd('CHOPPING_EN', 0)
+
+    def get_OCP_status(self):
+        """Return the raw state of the overcurrent protection signal."""
+        return self.labphox.gpio_cmd('OCP_OUT_STATUS')
+
+    def enable_chopping(self):
+        """On overcurrent, limit (chop) the current instead of disabling the output."""
+        self.labphox.gpio_cmd('CHOPPING_EN', 1)
+
+    def disable_chopping(self):
+        """On overcurrent, disable the output. Use reset_OCP() to recover."""
+        self.labphox.gpio_cmd('CHOPPING_EN', 0)
+
+    # --- Measurements and diagnostics ---
+
+    def get_converter_voltage(self):
+        """Measure and return the converter output voltage in V."""
+        converter_gain = self.measured_adc_ref * self.converter_divider / self.ADC_12B_res
+        code = self.measure_ADC(self.converter_ADC)
+        converter_voltage = round(code * converter_gain, self.decimals)
+        self.MEASURED_converter_voltage = converter_voltage
+        return converter_voltage
+
+    def get_bias_voltage(self):
+        """Measure and return the negative bias supply voltage in V."""
+        bias_gain = self.measured_adc_ref * ((self.bv_R2 + self.bv_R1) / self.bv_R1) / self.ADC_12B_res
+        bias_offset = self.measured_adc_ref*self.bv_R2/self.bv_R1
+        code = self.measure_ADC(self.bv_ADC)
+        bias_voltage = code * bias_gain-bias_offset
+
+        return round(bias_voltage, self.decimals)
+
+    def get_internal_temperature(self):
+        """Measure and return the microcontroller temperature in degrees Celsius."""
+        code = self.measure_ADC(16)
+        VSENSE = self.measured_adc_ref * code / self.ADC_12B_res
+        V25 = 0.76
+        Avg_Slope = 0.0025
+        temp = ((VSENSE - V25) / Avg_Slope) + 25
+        return temp
+
+    def get_HW_revision(self):
+        """Return the hardware revision reported by the board."""
+        return self.labphox.HW
+
+    def test_internals(self, voltage=10):
+        """Send a pulse through the internal test circuit and return the current waveform in mA.
+
+        Needs hardware revision 4 or newer; returns None otherwise. Restores the output voltage afterwards.
+        """
+        if self.HW_rev_N >= 4:
+            last_voltage = self.converter_voltage
+            self.set_output_voltage(voltage)
+            voltage = self.MEASURED_converter_voltage
+            expected_current = ((voltage - 2.2) / 10000 + (voltage - 3) / 4700 + voltage / 480) * 1000
+            test_current = self.discharge()
+            if self.plot:
+                plt.plot(test_current)
+                plt.hlines(expected_current, 0, len(test_current), colors='red', linestyles='dashed')
+                plt.xlabel('Sample')
+                plt.ylabel('Current [mA]')
+            self.set_output_voltage(last_voltage)
+            return test_current
+        else:
+            print('Discharge is not possible in this HW revision')
+            return None
+
+    # --- Network settings (set_* values are saved on the board and used after a reboot) ---
+
+    def set_ip(self, add='192.168.1.101'):
+        """Save the IP address of the board."""
+        self.labphox.ETHERNET_cmd('set_ip_str', add)
+
+    def get_ip(self):
+        """Print and return the saved IP address."""
+        add = self.labphox.ETHERNET_cmd('get_ip_str')
+        print(f'IP: {add}')
+        return add
+
+    def set_sub_net_mask(self, mask='255.255.255.0'):
+        """Save the subnet mask."""
+        self.labphox.ETHERNET_cmd('set_mask_str', mask)
+
+    def get_sub_net_mask(self):
+        """Print and return the saved subnet mask."""
+        mask = self.labphox.ETHERNET_cmd('get_mask_str')
+        print(f'Subnet Mask: {mask if mask else "not set (FW default 255.255.255.0)"}')
+        return mask
+
+    def set_gateway(self, gateway='192.168.1.1'):
+        """Save the gateway address. Needs board firmware 5.1.1 or newer."""
+        self.labphox.ETHERNET_cmd('set_gateway_str', gateway)
+
+    def get_gateway(self):
+        """Print and return the saved gateway address. Needs board firmware 5.1.1 or newer."""
+        gateway = self.labphox.ETHERNET_cmd('get_gateway_str')
+        print(f'Gateway: {gateway if gateway else "not set (FW default <subnet>.1)"}')
+        return gateway
+
+    def set_eth_port(self, port=7):
+        """Save the UDP port. Needs board firmware 5.1.1 or newer."""
+        self.labphox.ETHERNET_cmd('set_port', port)
+
+    def get_eth_port(self):
+        """Print and return the saved UDP port. Needs board firmware 5.1.1 or newer."""
+        port = self.labphox.ETHERNET_cmd('get_port')
+        print(f'UDP port: {port if port else "not set (FW default 7)"}')
+        return port
+
+    def get_active_network_config(self):
+        """Network settings currently in use by the device (may differ from flash until reboot)."""
+        config = self.labphox.ETHERNET_cmd('get_active_config')
+        for key, val in config.items():
+            print(f'{key}: {val}')
+        return config
+
+    # --- Deprecated ---
+
+    def flash(self, path=None):
+        """Deprecated: it wrote an outdated bundled image over USB, which would erase the bootloader on newer boards."""
+        raise NotImplementedError('flash() has been removed. Please contact QphoX to update the board firmware.')
+
+    # ==========================================================================
+    # INTERNAL: used by the public API and the GUI. May change without notice.
+    # ==========================================================================
+
+    # --- Initialisation ---
 
     def __constants(self):
         file = open(self.constants_file_name)
@@ -137,6 +543,26 @@ class Cryoswitch:
         else:
             print(f'Failed to load constants, HW revision {self.HW_rev} not int {constants.keys()}')
 
+    def tracking_init(self):
+        file = open(self.track_states_file)
+        states = json.load(file)
+        file.close()
+        if self.SN not in states.keys():
+            states[self.SN] = states['SN']
+            with open(self.track_states_file, 'w') as outfile:
+                json.dump(states, outfile, indent=4, sort_keys=True)
+
+    def pulse_logging_init(self):
+        if not os.path.isfile(self.pulse_logging_filename):
+            file = open(self.pulse_logging_filename, 'w')
+            file.close()
+
+    def log_wav_init(self):
+        if not os.path.isdir(self.log_wav_dir):
+            os.mkdir(self.log_wav_dir)
+
+    # --- Device ---
+
     def set_FW_upgrade_mode(self):
         self.labphox.reset_cmd('boot')
 
@@ -147,16 +573,7 @@ class Cryoswitch:
 
         return [UID0, UID1, UID2]
 
-    def flash(self, path=None):
-        """Removed: it wrote an outdated bundled image over USB, which would erase the bootloader on newer boards."""
-        raise NotImplementedError('flash() has been removed. Please contact QphoX to update the board firmware.')
-
-    def reset(self):
-        self.labphox.reset_cmd('reset')
-        time.sleep(3)
-
-    def reconnect(self):
-        self.labphox.connect()
+    # --- Supplies and output stage ---
 
     def enable_5V(self):
         self.labphox.gpio_cmd('EN_5V', 1)
@@ -170,71 +587,6 @@ class Cryoswitch:
     def disable_3V3(self):
         self.labphox.gpio_cmd('EN_3V3', 0)
 
-    def standby(self):
-        self.set_output_voltage(5)
-        self.disable_converter()
-        self.disable_negative_supply()
-        self.disable_3V3()
-        self.disable_5V()
-
-    def calculate_error(self, measured, set):
-        error = abs((measured - set) / set)
-        return error
-
-    def measure_ADC(self, channel):
-        self.labphox.ADC_cmd('select', channel)
-        time.sleep(self.wait_time)
-        return self.labphox.ADC_cmd('get')
-
-    def get_converter_voltage(self):
-        converter_gain = self.measured_adc_ref * self.converter_divider / self.ADC_12B_res
-        code = self.measure_ADC(self.converter_ADC)
-        converter_voltage = round(code * converter_gain, self.decimals)
-        self.MEASURED_converter_voltage = converter_voltage
-        return converter_voltage
-
-    def get_bias_voltage(self):
-        bias_gain = self.measured_adc_ref * ((self.bv_R2 + self.bv_R1) / self.bv_R1) / self.ADC_12B_res
-        bias_offset = self.measured_adc_ref*self.bv_R2/self.bv_R1
-        code = self.measure_ADC(self.bv_ADC)
-        bias_voltage = code * bias_gain-bias_offset
-
-        return round(bias_voltage, self.decimals)
-
-    def check_voltage(self, measured_voltage, target_voltage, tolerance=0.1, pre_str=''):
-        error = self.calculate_error(measured_voltage, target_voltage)
-        if error > tolerance:
-            print(f'{pre_str} Failed to set voltage: {target_voltage} , measured voltage: {round(measured_voltage, self.decimals)}V')
-            # print(pre_str, 'failed to set voltage , measured voltage', round(measured_voltage, self.decimals))
-            return False
-        else:
-            # print(pre_str, 'voltage set to', round(measured_voltage, self.decimals), 'V')
-            print(f'{pre_str} Voltage set to {round(measured_voltage, self.decimals)}V')
-            return True
-
-    def get_HW_revision(self):
-        return self.labphox.HW
-
-    def get_internal_temperature(self):
-        code = self.measure_ADC(16)
-        VSENSE = self.measured_adc_ref * code / self.ADC_12B_res
-        V25 = 0.76
-        Avg_Slope = 0.0025
-        temp = ((VSENSE - V25) / Avg_Slope) + 25
-        return temp
-
-    def get_V_ref(self):
-        if self.ADC_cal_ref:
-            self.labphox.ADC3_cmd('select', 8)
-            time.sleep(self.wait_time)
-            code = self.labphox.ADC3_cmd('get')
-            Ref_2V5_code = code
-            ADC_ref = 2.5 * self.ADC_12B_res / Ref_2V5_code
-            return round(ADC_ref, 4)
-        else:
-            print('Calibration reference is not available in this HW rev')
-            return None
-
     def enable_negative_supply(self):
         self.labphox.gpio_cmd('EN_CHGP', 1)
         time.sleep(1)
@@ -247,46 +599,23 @@ class Cryoswitch:
         self.labphox.gpio_cmd('EN_CHGP', 0)
         return self.get_bias_voltage()
 
-    def calculate_output_code(self, Vout):
-        Vout = (Vout - self.converter_correction_codes[1]) / self.converter_correction_codes[0]
-        code = ((self.converter_VREF - (
-                    Vout - self.converter_VREF * (1 + (self.converter_R1 / self.converter_R2))) * (
-                                self.converter_Rf / self.converter_R1)) * (self.ADC_12B_res / self.measured_adc_ref))
+    def enable_converter(self, init_voltage=None):
+        code = self.calculate_output_code(5)
+        self.labphox.DAC_cmd('set', DAC=1, value=code)
+        self.labphox.DAC_cmd('on', DAC=1)
+        self.labphox.gpio_cmd('PWR_EN', 1)
+        self.labphox.gpio_cmd('DCDC_EN', 1)
 
-        code = int(code)
-        if code < self.converter_DAC_lower_bound or code > self.converter_DAC_upper_bound:
-            print('Wrong DAC value, dont mess with the DAC. DAC angry.')
-            return False
+        if init_voltage is None:
+            init_voltage = self.converter_voltage
 
-        return code
+        self.set_output_voltage(init_voltage)
 
-    def set_output_voltage(self, Vout):
-        if self.converter_output_voltage_range[0] <= Vout <= self.converter_output_voltage_range[1]:
-            if Vout > 10:
-                self.disable_negative_supply()
-            else:
-                self.enable_negative_supply()
-            self.labphox.DAC_cmd('on', DAC=1)
-            code = self.calculate_output_code(Vout)
-            if code:
-                self.labphox.DAC_cmd('set', DAC=1, value=code)
-                # if Vout < self.converter_voltage:
-                #     self.discharge()
-                time.sleep(2)
-                self.converter_voltage = Vout
-                measured_voltage = self.get_converter_voltage()
-
-                if self.verbose:
-                    self.check_voltage(measured_voltage, Vout, tolerance=self.tolerance, pre_str='CONVERTER STATUS:')
-
-                return measured_voltage
-            else:
-                print(f'Failed to calculate output code')
-                return False
-        else:
-            print(f'Voltage outside of range ({self.converter_output_voltage_range[0]}V-{self.converter_output_voltage_range[1]}V)')
-
-        return False
+    def disable_converter(self):
+        code = self.calculate_output_code(5)
+        self.labphox.DAC_cmd('set', DAC=1, value=code)
+        self.labphox.gpio_cmd('DCDC_EN', 0)
+        self.labphox.gpio_cmd('PWR_EN', 0)
 
     def enable_output_channels(self):
         enabled = False
@@ -310,60 +639,6 @@ class Cryoswitch:
     def disable_output_channels(self):
         self.labphox.IO_expander_cmd('off')
 
-    def enable_converter(self, init_voltage=None):
-        code = self.calculate_output_code(5)
-        self.labphox.DAC_cmd('set', DAC=1, value=code)
-        self.labphox.DAC_cmd('on', DAC=1)
-        self.labphox.gpio_cmd('PWR_EN', 1)
-        self.labphox.gpio_cmd('DCDC_EN', 1)
-
-        if init_voltage is None:
-            init_voltage = self.converter_voltage
-
-        self.set_output_voltage(init_voltage)
-
-    def disable_converter(self):
-        code = self.calculate_output_code(5)
-        self.labphox.DAC_cmd('set', DAC=1, value=code)
-        self.labphox.gpio_cmd('DCDC_EN', 0)
-        self.labphox.gpio_cmd('PWR_EN', 0)
-
-    def enable_OCP(self):
-        code = self.calculate_OCP_code(50)
-        self.labphox.DAC_cmd('set', DAC=2, value=code)
-        self.labphox.DAC_cmd('on', DAC=2)
-        self.set_OCP_mA(100)
-
-    def reset_OCP(self):
-        self.labphox.gpio_cmd('CHOPPING_EN', 1)
-        time.sleep(0.2)
-        self.labphox.gpio_cmd('CHOPPING_EN', 0)
-
-    def calculate_OCP_code(self, OCP_value):
-            code = int(OCP_value*(self.current_sense_R*self.current_gain*self.ADC_12B_res/(self.OCP_gain*1000*self.measured_adc_ref)))
-            if 0 < code < 4095:
-                return code
-            else:
-                return None
-
-    def set_OCP_mA(self, OCP_value):
-        if self.OCP_range[0] <= OCP_value <= self.OCP_range[1]:
-            DAC_reg = self.calculate_OCP_code(OCP_value)
-            if DAC_reg:
-                self.labphox.DAC_cmd('set', DAC=2, value=DAC_reg)
-                return OCP_value
-        print(f'Over current protection outside of range {self.OCP_range[0]}-{self.OCP_range[1]}mA')
-        return None
-
-    def get_OCP_status(self):
-        return self.labphox.gpio_cmd('OCP_OUT_STATUS')
-
-    def enable_chopping(self):
-        self.labphox.gpio_cmd('CHOPPING_EN', 1)
-
-    def disable_chopping(self):
-        self.labphox.gpio_cmd('CHOPPING_EN', 0)
-
     def reset_output_supervisor(self):
         self.disable_converter()
         self.labphox.gpio_cmd('FORCE_PWR_EN', 1)
@@ -371,25 +646,62 @@ class Cryoswitch:
         self.labphox.gpio_cmd('FORCE_PWR_EN', 0)
         self.enable_converter()
 
-    def get_output_state(self):
-        return self.labphox.gpio_cmd('PWR_STATUS')
+    # --- Measurement and conversion ---
 
-    def set_pulse_duration_ms(self, ms_duration):
-        if self.pulse_duration_range[0] <= ms_duration <= self.pulse_duration_range[1]:
-            self.pulse_duration_ms = ms_duration
-            pulse_offset = 100
-            self.labphox.timer_cmd('duration', round(ms_duration * 100 + pulse_offset))
-            if self.verbose:
-                print(f'Pulse duration set to {ms_duration} ms')
-        else:
-            print(f'Pulse duration outside of range ({self.pulse_duration_range[0]}-{self.pulse_duration_range[1]}ms)')
+    def measure_ADC(self, channel):
+        self.labphox.ADC_cmd('select', channel)
+        time.sleep(self.wait_time)
+        return self.labphox.ADC_cmd('get')
 
-    def set_sampling_frequency_khz(self, f_khz):
-        if self.sampling_frequency_range[0] <= f_khz <= self.sampling_frequency_range[1]:
-            self.labphox.timer_cmd('sampling', int(84000/f_khz))
-            self.sampling_freq = f_khz * 1000
+    def get_V_ref(self):
+        if self.ADC_cal_ref:
+            self.labphox.ADC3_cmd('select', 8)
+            time.sleep(self.wait_time)
+            code = self.labphox.ADC3_cmd('get')
+            Ref_2V5_code = code
+            ADC_ref = 2.5 * self.ADC_12B_res / Ref_2V5_code
+            return round(ADC_ref, 4)
         else:
-            print(f'Sampling frequency outside of range ({self.sampling_frequency_range[0]}-{self.sampling_frequency_range[1]}khz)')
+            print('Calibration reference is not available in this HW rev')
+            return None
+
+    def get_current_gain(self):
+        return 1000 * self.measured_adc_ref / (self.current_sense_R * self.current_gain * self.ADC_8B_res)
+
+    def calculate_error(self, measured, set):
+        error = abs((measured - set) / set)
+        return error
+
+    def check_voltage(self, measured_voltage, target_voltage, tolerance=0.1, pre_str=''):
+        error = self.calculate_error(measured_voltage, target_voltage)
+        if error > tolerance:
+            print(f'{pre_str} Failed to set voltage: {target_voltage} , measured voltage: {round(measured_voltage, self.decimals)}V')
+            # print(pre_str, 'failed to set voltage , measured voltage', round(measured_voltage, self.decimals))
+            return False
+        else:
+            # print(pre_str, 'voltage set to', round(measured_voltage, self.decimals), 'V')
+            print(f'{pre_str} Voltage set to {round(measured_voltage, self.decimals)}V')
+            return True
+
+    def calculate_output_code(self, Vout):
+        Vout = (Vout - self.converter_correction_codes[1]) / self.converter_correction_codes[0]
+        code = ((self.converter_VREF - (
+                    Vout - self.converter_VREF * (1 + (self.converter_R1 / self.converter_R2))) * (
+                                self.converter_Rf / self.converter_R1)) * (self.ADC_12B_res / self.measured_adc_ref))
+
+        code = int(code)
+        if code < self.converter_DAC_lower_bound or code > self.converter_DAC_upper_bound:
+            print('Wrong DAC value, dont mess with the DAC. DAC angry.')
+            return False
+
+        return code
+
+    def calculate_OCP_code(self, OCP_value):
+            code = int(OCP_value*(self.current_sense_R*self.current_gain*self.ADC_12B_res/(self.OCP_gain*1000*self.measured_adc_ref)))
+            if 0 < code < 4095:
+                return code
+            else:
+                return None
 
     def calculate_polarization_current_mA(self, voltage=None, resistance=None):
         if not voltage:
@@ -407,30 +719,38 @@ class Cryoswitch:
 
         return round(th_current * 1000, 1)
 
-    def get_current_gain(self):
-        return 1000 * self.measured_adc_ref / (self.current_sense_R * self.current_gain * self.ADC_8B_res)
+    # --- Pulse sequence ---
 
-    def send_pulse(self):
-        if not self.get_power_status():
-            print('WARNING: Timing protection triggered, resetting...')
-            self.reset_output_supervisor()
+    def validate_port_contact(self, port, contact):
+        if port == 'A' and self.ports_enabled >= 1:
+            send_pulse = True
+        elif port == 'B' and self.ports_enabled >= 2:
+            send_pulse = True
+        elif port == 'C' and self.ports_enabled >= 3:
+            send_pulse = True
+        elif port == 'D' and self.ports_enabled >= 4:
+            send_pulse = True
+        else:
+            print(f'Port {port} not enabled')
+            return False
 
-        current_data = self.labphox.application_cmd('pulse', 1)
-
-        return current_data * self.get_current_gain()
-
-    def select_switch_model(self, model='R583423141'):
-        if model.upper() == 'R583423141'.upper():
-            self.current_switch_model = 'R583423141'
-            self.labphox.IO_expander_cmd('type', value=1)
-            return True
-
-        elif model.upper() == 'R573423600'.upper():
-            self.current_switch_model = 'R573423600'
-            self.labphox.IO_expander_cmd('type', value=2)
-            return True
+        if 0 < contact < 7:
+            return send_pulse
         else:
             return False
+
+    def select_output_channel(self, port, number, polarity):
+        if 0 < number < 7:
+            number = number - 1
+            if polarity:
+                reply = self.labphox.IO_expander_cmd('connect', port, number)
+            else:
+                reply = self.labphox.IO_expander_cmd('disconnect', port, number)
+
+            return self.validate_selected_channel(number, polarity, reply)
+        else:
+            print('Contact out of range')
+            return None
 
     def validate_selected_channel(self, number, polarity, reply):
         if polarity and self.current_switch_model == 'R583423141':
@@ -460,18 +780,83 @@ class Cryoswitch:
         else:
             return True
 
-    def select_output_channel(self, port, number, polarity):
-        if 0 < number < 7:
-            number = number - 1
-            if polarity:
-                reply = self.labphox.IO_expander_cmd('connect', port, number)
-            else:
-                reply = self.labphox.IO_expander_cmd('disconnect', port, number)
-
-            return self.validate_selected_channel(number, polarity, reply)
+    def select_and_pulse(self, port, contact, polarity):
+        if polarity:
+            polarity = 1
         else:
-            print('Contact out of range')
+            polarity = 0
+        selection_result = self.select_output_channel(port, contact, polarity)
+        if selection_result:
+            current_profile = self.send_pulse()
+            self.disable_output_channels()
+            if self.plot:
+                self.plotting_function(current_profile=current_profile, port=port, contact=contact, polarity=polarity)
+            if self.track_states:
+                self.save_switch_state(port, contact, polarity)
+            if self.pulse_logging:
+                self.log_pulse(port, contact, polarity, current_profile.max())
+            if self.log_wav:
+                self.log_waveform(port, contact, polarity, current_profile)
+            return current_profile
+        else:
+            return []
+
+    def send_pulse(self):
+        if not self.get_power_status():
+            print('WARNING: Timing protection triggered, resetting...')
+            self.reset_output_supervisor()
+
+        current_data = self.labphox.application_cmd('pulse', 1)
+
+        return current_data * self.get_current_gain()
+
+    def discharge(self):
+        if self.HW_rev_N >= 4:
+            self.labphox.application_cmd('test_circuit', 1)
+            test_current = self.send_pulse()
+            self.labphox.application_cmd('test_circuit', 0)
+            return test_current
+        else:
             return None
+
+    # --- State tracking, logging and plotting ---
+
+    def save_switch_state(self, port, contact, polarity):
+        file = open(self.track_states_file)
+        states = json.load(file)
+        file.close()
+
+        SN = self.SN
+        port = 'port_' + str(port)
+        contact = 'contact_' + str(contact)
+        if SN in states.keys():
+            states[SN][port][contact] = polarity
+
+            with open(self.track_states_file, 'w') as outfile:
+                json.dump(states, outfile, indent=4, sort_keys=True)
+
+    def log_pulse(self, port, contact, polarity, max_current):
+        if polarity:
+            direction = 'Connect   '
+        else:
+            direction = 'Disconnect'
+
+        pulse_string = direction + '-> Port:' + port + '-' + str(contact) + ', CurrentMax:' + str(round(max_current)) + ' Timestamp:' + str(int(time.time()))
+
+        if max_current < self.warning_threshold_current:
+            warning_string = ' *Warnings: Low current detected!'
+        else:
+            warning_string = ''
+
+        with open(self.pulse_logging_filename, 'a') as logging_file:
+            logging_file.write(pulse_string + warning_string + '\n')
+
+    def log_waveform(self, port, contact, polarity, current_profile):
+        name = self.log_wav_dir + '\\' + str(int(time.time())) + '_' + str(
+            self.MEASURED_converter_voltage) + 'V_' + str(port) + str(contact) + '_' + str(polarity) + '.json'
+        waveform = {'time':time.time(), 'voltage': self.MEASURED_converter_voltage, 'port': port, 'contact': contact, 'polarity':polarity, 'SF': self.sampling_freq,'data':list(current_profile)}
+        with open(name, 'w') as outfile:
+            json.dump(waveform, outfile, indent=4, sort_keys=True)
 
     def plotting_function(self, current_profile, port, contact, polarity):
         if polarity:
@@ -507,298 +892,6 @@ class Cryoswitch:
             plt.ylim(0, 200)
         plt.grid()
         plt.show()
-
-    def select_and_pulse(self, port, contact, polarity):
-        if polarity:
-            polarity = 1
-        else:
-            polarity = 0
-        selection_result = self.select_output_channel(port, contact, polarity)
-        if selection_result:
-            current_profile = self.send_pulse()
-            self.disable_output_channels()
-            if self.plot:
-                self.plotting_function(current_profile=current_profile, port=port, contact=contact, polarity=polarity)
-            if self.track_states:
-                self.save_switch_state(port, contact, polarity)
-            if self.pulse_logging:
-                self.log_pulse(port, contact, polarity, current_profile.max())
-            if self.log_wav:
-                self.log_waveform(port, contact, polarity, current_profile)
-            return current_profile
-        else:
-            return []
-
-    def save_switch_state(self, port, contact, polarity):
-        file = open(self.track_states_file)
-        states = json.load(file)
-        file.close()
-
-        SN = self.SN
-        port = 'port_' + str(port)
-        contact = 'contact_' + str(contact)
-        if SN in states.keys():
-            states[SN][port][contact] = polarity
-
-            with open(self.track_states_file, 'w') as outfile:
-                json.dump(states, outfile, indent=4, sort_keys=True)
-
-    def get_switches_state(self, port=None):
-        file = open(self.track_states_file)
-        states = json.load(file)
-        file.close()
-        ports = []
-        if self.ports_enabled == 1:
-            ports = ['A']
-        elif self.ports_enabled == 2:
-            ports = ['A', 'B']
-        elif self.ports_enabled == 3:
-            ports = ['A', 'B', 'C']
-        elif self.ports_enabled == 4:
-            ports = ['A', 'B', 'C', 'D']
-
-        if self.SN in states.keys():
-            if port in ports:
-                current_state = states[self.SN]
-                print('Port ' + port + ' state')
-                for switch in range(1, 7):
-                    state = current_state['port_' + port]['contact_' + str(switch)]
-                    if state:
-                        if switch == 1:
-                            print(str(switch) + ' ----' + chr(0x2510))
-                        else:
-                            print(str(switch) + ' ----' + chr(0x2524))
-                    else:
-                        print(str(switch) + ' -  -' + chr(0x2502))
-                print('      ' + chr(0x2514) + '- COM')
-                print('')
-
-            return states[self.SN]
-        else:
-            return None
-
-    def log_waveform(self, port, contact, polarity, current_profile):
-        name = self.log_wav_dir + '\\' + str(int(time.time())) + '_' + str(
-            self.MEASURED_converter_voltage) + 'V_' + str(port) + str(contact) + '_' + str(polarity) + '.json'
-        waveform = {'time':time.time(), 'voltage': self.MEASURED_converter_voltage, 'port': port, 'contact': contact, 'polarity':polarity, 'SF': self.sampling_freq,'data':list(current_profile)}
-        with open(name, 'w') as outfile:
-            json.dump(waveform, outfile, indent=4, sort_keys=True)
-
-    def log_pulse(self, port, contact, polarity, max_current):
-        if polarity:
-            direction = 'Connect   '
-        else:
-            direction = 'Disconnect'
-
-        pulse_string = direction + '-> Port:' + port + '-' + str(contact) + ', CurrentMax:' + str(round(max_current)) + ' Timestamp:' + str(int(time.time()))
-
-        if max_current < self.warning_threshold_current:
-            warning_string = ' *Warnings: Low current detected!'
-        else:
-            warning_string = ''
-
-        with open(self.pulse_logging_filename, 'a') as logging_file:
-            logging_file.write(pulse_string + warning_string + '\n')
-
-    def get_pulse_history(self, port=None, pulse_number=None):
-        if not pulse_number:
-            pulse_number = self.log_pulses_to_display
-
-        with open(self.pulse_logging_filename, 'r') as logging_file:
-            pulse_info = logging_file.readlines()
-
-        list_for_display = []
-        counter = 0
-        for idx, pulse in enumerate(pulse_info):
-            pulse = pulse_info[-idx-1]
-            if port:
-                if "Port:" + port + "-" in pulse:
-                    list_for_display.append(pulse)
-                    counter += 1
-            else:
-                list_for_display.append(pulse)
-                counter += 1
-
-            if counter >= pulse_number:
-                break
-
-        for idx, pulse in enumerate(list_for_display):
-            raw_data = list_for_display[-idx - 1].split(',')
-            if '*' in raw_data[-1]:
-                extra_text = raw_data[1].split('*')[-1].strip()
-                pulse_time = time.localtime(int(raw_data[1].split('*')[0].split(':')[-1].strip()))
-            else:
-                extra_text = ''
-                pulse_time = time.localtime(int(raw_data[1].split(':')[-1].strip()))
-
-            print(raw_data[0] + ', ' + time.strftime("%a %b-%m %H:%M:%S%p", pulse_time) + ' ' + extra_text)
-
-    def validate_port_contact(self, port, contact):
-        if port == 'A' and self.ports_enabled >= 1:
-            send_pulse = True
-        elif port == 'B' and self.ports_enabled >= 2:
-            send_pulse = True
-        elif port == 'C' and self.ports_enabled >= 3:
-            send_pulse = True
-        elif port == 'D' and self.ports_enabled >= 4:
-            send_pulse = True
-        else:
-            print(f'Port {port} not enabled')
-            return False
-
-        if 0 < contact < 7:
-            return send_pulse
-        else:
-            return False
-
-    def connect(self, port, contact):
-        send_pulse = self.validate_port_contact(port, contact)
-
-        if send_pulse:
-            if self.debug:
-                print(f'Connecting Port:{port}, Contact {contact}')
-
-            current_profile = self.select_and_pulse(port, contact, 1)
-            return current_profile
-        else:
-            print(f'Port or contact out of range: Port {port}, Contact {contact}')
-            return None
-
-    def disconnect(self, port, contact):
-        send_pulse = self.validate_port_contact(port, contact)
-
-        if send_pulse:
-            if self.debug:
-                print(f'Connecting Port:{port}, Contact {contact}')
-
-            current_profile = self.select_and_pulse(port, contact, 0)
-            return current_profile
-        else:
-            print(f'Port or contact out of range: Port {port}, Contact {contact}')
-            return None
-
-    def disconnect_all(self, port):
-        for contact in range(1, 7):
-            self.disconnect(port, contact)
-        if self.plot:
-            plt.legend([1, 2, 3, 4, 5, 6])
-
-    def smart_connect(self, port, contact, force=False):
-        states = self.get_switches_state()
-        port_state = states['port_' + port]
-        contacts = [1, 2, 3, 4, 5, 6]
-        contacts.remove(contact)
-        for other_contact in contacts:
-            if port_state['contact_' + str(other_contact)] == 1:
-                print('Disconnecting', other_contact)
-                self.disconnect(port, other_contact)
-
-        if port_state['contact_' + str(contact)] == 1:
-            print('Contact', contact, 'is already connected')
-            if force:
-                print('Connecting', contact)
-                return self.connect(port, contact)
-        else:
-            print('Connecting', contact)
-            return self.connect(port, contact)
-
-        return None
-
-    def discharge(self):
-        if self.HW_rev_N >= 4:
-            self.labphox.application_cmd('test_circuit', 1)
-            test_current = self.send_pulse()
-            self.labphox.application_cmd('test_circuit', 0)
-            return test_current
-        else:
-            return None
-
-    def test_internals(self, voltage=10):
-        if self.HW_rev_N >= 4:
-            last_voltage = self.converter_voltage
-            self.set_output_voltage(voltage)
-            voltage = self.MEASURED_converter_voltage
-            expected_current = ((voltage - 2.2) / 10000 + (voltage - 3) / 4700 + voltage / 480) * 1000
-            test_current = self.discharge()
-            if self.plot:
-                plt.plot(test_current)
-                plt.hlines(expected_current, 0, len(test_current), colors='red', linestyles='dashed')
-                plt.xlabel('Sample')
-                plt.ylabel('Current [mA]')
-            self.set_output_voltage(last_voltage)
-            return test_current
-        else:
-            print('Discharge is not possible in this HW revision')
-            return None
-
-    def get_power_status(self):
-        return self.labphox.gpio_cmd('PWR_STATUS')
-
-    def set_ip(self, add='192.168.1.101'):
-        self.labphox.ETHERNET_cmd('set_ip_str', add)
-
-    def get_ip(self):
-        add = self.labphox.ETHERNET_cmd('get_ip_str')
-        print(f'IP: {add}')
-        return add
-
-    def set_sub_net_mask(self, mask='255.255.255.0'):
-        self.labphox.ETHERNET_cmd('set_mask_str', mask)
-
-    def get_sub_net_mask(self):
-        mask = self.labphox.ETHERNET_cmd('get_mask_str')
-        print(f'Subnet Mask: {mask if mask else "not set (FW default 255.255.255.0)"}')
-        return mask
-
-    def set_gateway(self, gateway='192.168.1.1'):
-        self.labphox.ETHERNET_cmd('set_gateway_str', gateway)
-
-    def get_gateway(self):
-        gateway = self.labphox.ETHERNET_cmd('get_gateway_str')
-        print(f'Gateway: {gateway if gateway else "not set (FW default <subnet>.1)"}')
-        return gateway
-
-    def set_eth_port(self, port=7):
-        self.labphox.ETHERNET_cmd('set_port', port)
-
-    def get_eth_port(self):
-        port = self.labphox.ETHERNET_cmd('get_port')
-        print(f'UDP port: {port if port else "not set (FW default 7)"}')
-        return port
-
-    def get_active_network_config(self):
-        """Network settings currently in use by the device (may differ from flash until reboot)."""
-        config = self.labphox.ETHERNET_cmd('get_active_config')
-        for key, val in config.items():
-            print(f'{key}: {val}')
-        return config
-
-    def start(self):
-        if self.verbose:
-            print('Initialization...')
-        self.labphox.ADC_cmd('start')
-
-        self.enable_3V3()
-        self.enable_5V()
-        self.enable_OCP()
-        self.set_OCP_mA(80)
-        self.enable_chopping()
-
-        self.set_pulse_duration_ms(15)
-
-        self.enable_converter()
-        # self.set_output_voltage(5)
-
-        time.sleep(1)
-        self.enable_output_channels()
-        self.select_switch_model('R583423141')
-
-        if not self.get_power_status():
-            if self.verbose:
-                print('POWER STATUS: Output voltage not enabled')
-        else:
-            if self.verbose:
-                print('POWER STATUS: Ready')
 
 
 if __name__ == "__main__":

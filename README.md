@@ -30,7 +30,7 @@ A basic implementation of the CryoSwitchController class can be done with the fo
 - set_pulse_duration_ms(ms_duration)
  
         Input: Pulse width duration in milliseconds (ms_duration).
-        Default: 10ms.
+        Default: 15ms.
         Sets the output pulse (positive/negative) duration in milliseconds.
  
 - connect(port, contact)
@@ -75,3 +75,17 @@ A basic implementation of the CryoSwitchController class can be done with the fo
         Disables the chopping function. When an overcurrent condition occurs, the controller will disable the output voltage. Please refer to the installation guide for further information.
 
 
+## Public API
+These are the supported functions. Each one is described in `CryoSwitchController.py`, or with `help(Cryoswitch.connect)` in Python.
+Everything else in that file is internal and may change without notice.
+
+| Group | Functions |
+|---|---|
+| Setup and power | `start`, `standby`, `reset`, `reconnect`, `get_power_status`, `get_output_state` |
+| Switching | `connect`, `disconnect`, `disconnect_all`, `smart_connect`, `get_switches_state`, `get_pulse_history`, `select_switch_model` |
+| Pulse settings | `set_output_voltage`, `set_pulse_duration_ms`, `set_sampling_frequency_khz` |
+| Overcurrent protection | `enable_OCP`, `set_OCP_mA`, `reset_OCP`, `get_OCP_status`, `enable_chopping`, `disable_chopping` |
+| Measurements and diagnostics | `get_converter_voltage`, `get_bias_voltage`, `get_internal_temperature`, `get_HW_revision`, `test_internals` |
+| Network settings | `set_ip`, `get_ip`, `set_sub_net_mask`, `get_sub_net_mask`, `set_gateway`, `get_gateway`, `set_eth_port`, `get_eth_port`, `get_active_network_config` |
+
+`flash()` has been removed: contact QphoX to update the board firmware.
