@@ -1,8 +1,9 @@
-_VERSION = "v1.1.1"  # nopep8
+_VERSION = "v1.2.0"  # nopep8
 
 # Changelog
 # 1.1: Removed numpy dependency
 # 1.1.1: Fixed Ethernet connection problem on the board by adding missing get/setters. Added Feature Flagging by HW semantic versioning 
+# 1.2.0: Added firmware update over Ethernet (About > Update Firmware)
 
 import hashlib
 import json
@@ -31,7 +32,7 @@ from pyqtgraph import PlotWidget
 # TODO: pulses >100ms will be silently set to 100ms - better way? change line edit when used
 # TODO: Connect ALL useful?
 class AboutDialog(QtWidgets.QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, on_update_firmware=None):
         super(AboutDialog, self).__init__(parent)
 
         self.setWindowTitle("About")
@@ -51,6 +52,13 @@ class AboutDialog(QtWidgets.QDialog):
         layout.addWidget(self.authorLabel)
         layout.addWidget(self.descriptionLabel)
         layout.addWidget(self.creditsLabel)
+
+        if on_update_firmware is not None:
+            self.updateFirmwareButton = QtWidgets.QPushButton("Update Firmware", self)
+            self.updateFirmwareButton.setToolTip("Install a new firmware image on the connected board (Ethernet only)")
+            self.updateFirmwareButton.setAutoDefault(False)
+            self.updateFirmwareButton.clicked.connect(lambda: on_update_firmware(self))
+            layout.addWidget(self.updateFirmwareButton, alignment=Qt.AlignRight)
 
         self.setLayout(layout)
 
@@ -597,8 +605,42 @@ class CSCApp(QWidget):
         self.show()
 
     def show_about_dialog(self):
-        dialog = AboutDialog()
+        dialog = AboutDialog(self, on_update_firmware=self.show_firmware_update)
         dialog.exec_()
+
+    def show_firmware_update(self, parent):
+        # Imported lazily so the GUI still starts if the Updator package is missing.
+        try:
+            from Updator.firmware_update_window import FirmwareUpdateWindow
+
+            self.cs.labphox.require_firmware_update()
+        except (ImportError, NotImplementedError) as error:
+            QtWidgets.QMessageBox.warning(parent, "Firmware update unavailable", str(error))
+            return
+
+        attempted = []
+
+        def on_update(path, progress):
+            attempted.append(path)
+            return self.cs.update_firmware(path, progress=progress)
+
+        window = FirmwareUpdateWindow(on_update=on_update, parent=parent)
+        updated = window.exec_() == QtWidgets.QDialog.Accepted
+        if not attempted:
+            return  # cancelled before Update was pressed: board untouched
+
+        # Any attempt may have put the board in standby (outputs off) and, on success, rebooted it.
+        # start() sends the voltage, pulse and OCP settings again.
+        try:
+            self.initHW()
+        except Exception as error:
+            outcome = "The firmware was updated" if updated else "The firmware update did not complete"
+            QtWidgets.QMessageBox.warning(
+                parent,
+                "Reinitialization failed",
+                f"{outcome}, and re-initializing the board failed:\n{error}\n\n"
+                "Restart the control panel before switching.",
+            )
 
     def update_plot_data(self):
         try:

@@ -102,5 +102,5 @@ switch.update_firmware('update.bin')   # or update_firmware() to select the file
 switch.start()                         # the board has rebooted: start it again before switching
 ```
 
-The window needs extra packages: `pip install -r requirements-gui.txt`.
+The window and the GUI need extra packages: `pip install -r requirements-gui.txt`. In the GUI, use About > Update Firmware.
 Do not switch or power off the board during the update. If it fails, call `start()` before switching again.
